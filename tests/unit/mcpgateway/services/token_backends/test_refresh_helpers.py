@@ -16,6 +16,7 @@ import pytest
 # First-Party
 from mcpgateway.services.token_backends.refresh_helpers import (
     apply_omit_resource_and_normalize,
+    compute_effective_refresh_threshold,
     compute_prior_ttl,
 )
 
@@ -379,3 +380,40 @@ def test_apply_omit_resource_empty_resource_string():
         # Empty resource should be normalized (warning logged for explicitly configured empty string)
         assert oauth_config.get("resource") in [None, ""]
         # Warning may or may not be logged depending on normalization logic
+
+
+# ============================================================================
+# compute_effective_refresh_threshold() Tests
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    ("ttl_seconds", "configured_threshold", "expected"),
+    [
+        (3600, 300, 300),
+        (1500, 300, 300),
+        (600, 300, 120),
+        (300, 300, 60),
+        (288, 300, 57),
+        (60, 300, 12),
+        (30, 300, 10),
+        (10, 300, 5),
+        (1, 300, 0),
+        (288, 30, 30),
+        (288, 0, 0),
+    ],
+)
+def test_compute_effective_refresh_threshold_scales_with_lifetime(ttl_seconds, configured_threshold, expected):
+    """Short-lived tokens scale down to ~1/5 TTL while long-lived tokens keep the configured threshold."""
+    now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
+    expires_at = now + timedelta(seconds=ttl_seconds)
+    assert compute_effective_refresh_threshold(expires_at, now, configured_threshold) == expected
+
+
+def test_compute_effective_refresh_threshold_iso_strings_and_missing_fallback():
+    """ISO timestamps compute adaptive threshold; missing or invalid inputs fall back to configured value."""
+    assert compute_effective_refresh_threshold("2026-12-28T12:04:48Z", "2026-12-28T12:00:00Z", 300) == 57
+    assert compute_effective_refresh_threshold("2026-12-28T12:04:48Z", None, 300) == 300
+    assert compute_effective_refresh_threshold(None, "2026-12-28T12:00:00Z", 300) == 300
+    assert compute_effective_refresh_threshold("not-a-date", "2026-12-28T12:00:00Z", 300) == 300
+    assert compute_effective_refresh_threshold("2026-12-28T11:59:00Z", "2026-12-28T12:00:00Z", 300) == 300

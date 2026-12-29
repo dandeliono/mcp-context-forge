@@ -2684,3 +2684,88 @@ async def test_validation_token_missing_vault_record(response):
     assert await backend.read_validation_token("gw-1", "team-1", "caller@example.com") is None
     backend._vault_request.assert_awaited_once()
     assert backend._vault_request.await_args.args[0] == "GET"
+
+
+@pytest.mark.asyncio
+async def test_vault_short_lived_288s_fresh_token_does_not_refresh():
+    """Freshly issued 288s token in Vault does not trigger immediate refresh under 300s threshold."""
+    backend, _ = _make_backend_r7()
+    now = datetime.now(timezone.utc)
+    vault_resp = {
+        "data": {
+            "data": {
+                "token": {"access_token": "fresh-vault-288", "refresh_token": "rt-vault", "scopes": ["mcp.read"]},
+                "updated_at": now.isoformat(),
+                "expires_at": (now + timedelta(seconds=288)).isoformat(),
+            }
+        }
+    }
+    with patch.object(backend, "_vault_request", new_callable=AsyncMock, return_value=vault_resp):
+        with patch.object(backend, "_refresh_access_token", new_callable=AsyncMock) as mock_refresh:
+            token = await backend.get_user_token("gw-1", "team-1", "alice@example.com", threshold_seconds=300)
+
+    assert token == "fresh-vault-288"
+    mock_refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_vault_unexpired_token_falls_back_on_transient_refresh_failure():
+    """Vault backend returns the current unexpired access_token when refresh fails transiently."""
+    backend, _ = _make_backend_r7()
+    now = datetime.now(timezone.utc)
+    vault_resp = {
+        "data": {
+            "data": {
+                "token": {"access_token": "still-valid-vault", "refresh_token": "rt-vault", "scopes": ["mcp.read"]},
+                "updated_at": (now - timedelta(seconds=250)).isoformat(),
+                "expires_at": (now + timedelta(seconds=38)).isoformat(),
+            }
+        }
+    }
+    with patch.object(backend, "_vault_request", new_callable=AsyncMock, return_value=vault_resp):
+        with patch.object(backend, "_refresh_access_token", new_callable=AsyncMock, return_value=None):
+            token = await backend.get_user_token("gw-1", "team-1", "alice@example.com", threshold_seconds=300)
+
+    assert token == "still-valid-vault"
+
+
+@pytest.mark.asyncio
+async def test_vault_invalid_grant_skips_revoke_when_refresh_token_rotated_concurrently():
+    """Vault backend does not revoke stored tokens if a concurrent worker already rotated refresh_token."""
+    backend, mock_db = _make_backend_r7()
+    gateway = MagicMock()
+    gateway.oauth_config = {"client_id": "cid", "token_url": "https://api.ibkr.com/oauth2/api/v1/token"}
+    gateway.url = "https://api.ibkr.com/v1/api/mcp-public"
+    gateway.ca_certificate = None
+    gateway.client_cert = None
+    gateway.client_key = None
+    gateway.visibility = "public"
+    gateway.owner_email = None
+    mock_db.query.return_value.filter.return_value.first.return_value = gateway
+
+    now = datetime.now(timezone.utc)
+    latest_resp = {
+        "data": {
+            "data": {
+                "token": {"access_token": "concurrent-vault-new", "refresh_token": "rt-rotated", "scopes": ["mcp.read"]},
+                "expires_at": (now + timedelta(seconds=288)).isoformat(),
+            }
+        }
+    }
+    backend.revoke_user_tokens = AsyncMock()
+
+    with patch("mcpgateway.services.token_backends.vault_backend.OAuthManager") as mock_oauth_cls:
+        mock_oauth = AsyncMock()
+        mock_oauth.refresh_token.side_effect = OAuthInvalidGrantError("invalid_grant", error_code="invalid_grant", status_code=400, provider_error_code="invalid_grant")
+        mock_oauth_cls.return_value = mock_oauth
+        with patch.object(backend, "_vault_request", new_callable=AsyncMock, return_value=latest_resp):
+            result = await backend._do_refresh_access_token(
+                "gw-1",
+                "team-1",
+                "alice@example.com",
+                "rt-old",
+                {"token": {"scopes": ["mcp.read"]}, "user_id": "u1"},
+            )
+
+    assert result == "concurrent-vault-new"
+    backend.revoke_user_tokens.assert_not_called()

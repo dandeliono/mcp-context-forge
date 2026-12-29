@@ -13,6 +13,7 @@ Phase 2 (future): Add team_id column to oauth_tokens table and use it in queries
 """
 
 import asyncio
+from contextvars import ContextVar
 import logging
 from weakref import WeakValueDictionary
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,7 @@ from typing import Optional
 
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import Settings
@@ -28,10 +30,11 @@ from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.oauth_manager import OAuthError, OAuthInvalidGrantError, OAuthManager, parse_expires_in
 
 from .base import AbstractTokenBackend, AccessTokenDetails, TokenReauthorizationRequired, TokenRecord, ValidationToken
-from .refresh_helpers import apply_omit_resource_and_normalize, check_private_gateway_access, compute_prior_ttl
+from .refresh_helpers import apply_omit_resource_and_normalize, check_private_gateway_access, compute_effective_refresh_threshold, compute_prior_ttl
 
 logger = logging.getLogger(__name__)
 _refresh_locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Lock] = WeakValueDictionary()
+_last_refresh_outcome: ContextVar[str | None] = ContextVar("_db_last_refresh_outcome", default=None)
 
 
 # Note: _preserve_prior_ttl() has been replaced by compute_prior_ttl() from refresh_helpers.py
@@ -110,9 +113,11 @@ class DatabaseTokenBackend(AbstractTokenBackend):
                 if refresh_token:
                     encrypted_refresh = await self.encryption.encrypt_secret_async(refresh_token)
 
+            now = datetime.now(timezone.utc)
+
             # Calculate expiration (None if provider does not specify expires_in)
             if expires_in is not None:
-                expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+                expires_at = now + timedelta(seconds=expires_in)
             else:
                 logger.info(
                     "No expires_in from OAuth provider for gateway %s; token will not auto-expire",
@@ -122,8 +127,6 @@ class DatabaseTokenBackend(AbstractTokenBackend):
 
             # PHASE 1: Query by (gateway_id, app_user_email) - team_id IGNORED
             token_record = self.db.execute(select(OAuthToken).where(OAuthToken.gateway_id == gateway_id, OAuthToken.app_user_email == app_user_email)).scalar_one_or_none()
-
-            now = datetime.now(timezone.utc)
 
             if token_record:
                 # Update existing record
@@ -140,13 +143,14 @@ class DatabaseTokenBackend(AbstractTokenBackend):
                     token_record.learned_iss = learned_iss
                 token_record.updated_at = now
                 logger.info(
-                    "Updated OAuth tokens for gateway %s, app user %s, OAuth user %s",
+                    "Updated OAuth tokens for gateway %s, app user %s, OAuth user %s (expires_in=%s)",
                     SecurityValidator.sanitize_log_message(gateway_id),
                     SecurityValidator.sanitize_log_message(app_user_email),
                     SecurityValidator.sanitize_log_message(user_id),
+                    expires_in,
                 )
             else:
-                # Create new record
+                # Create new record with explicit timestamps so expires_at - updated_at matches expires_in
                 token_record = OAuthToken(
                     gateway_id=gateway_id,
                     user_id=user_id,
@@ -157,13 +161,16 @@ class DatabaseTokenBackend(AbstractTokenBackend):
                     scopes=scopes,
                     learned_aud=learned_aud,
                     learned_iss=learned_iss,
+                    created_at=now,
+                    updated_at=now,
                 )
                 self.db.add(token_record)
                 logger.info(
-                    "Stored new OAuth tokens for gateway %s, app user %s, OAuth user %s",
+                    "Stored new OAuth tokens for gateway %s, app user %s, OAuth user %s (expires_in=%s)",
                     SecurityValidator.sanitize_log_message(gateway_id),
                     SecurityValidator.sanitize_log_message(app_user_email),
                     SecurityValidator.sanitize_log_message(user_id),
+                    expires_in,
                 )
 
             self.db.commit()
@@ -196,6 +203,37 @@ class DatabaseTokenBackend(AbstractTokenBackend):
             )
             raise OAuthError("Token storage failed")
 
+    @staticmethod
+    def _get_refresh_lock(gateway_id: str, app_user_email: str) -> asyncio.Lock:
+        """Return the per-loop asyncio lock for a gateway and user.
+
+        Args:
+            gateway_id: Gateway identifier.
+            app_user_email: Authenticated caller's email.
+
+        Returns:
+            An asyncio.Lock shared by concurrent coroutines on the current event loop.
+        """
+        key = (asyncio.get_running_loop(), gateway_id, app_user_email)
+        lock = _refresh_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _refresh_locks[key] = lock
+        return lock
+
+    async def _decrypt_access_token(self, token_record: OAuthToken) -> str | None:
+        """Return the plain-text access token for a stored record.
+
+        Args:
+            token_record: Stored OAuth token row.
+
+        Returns:
+            Decrypted access token string, or None when decryption fails.
+        """
+        if self.encryption:
+            return await self.encryption.decrypt_secret_async(token_record.access_token)
+        return token_record.access_token
+
     async def get_user_token_details(self, gateway_id: str, team_id: str | None, app_user_email: str, threshold_seconds: int = 300) -> AccessTokenDetails | None:
         """Return the caller's token and metadata, preserving failure reasons.
 
@@ -213,12 +251,7 @@ class DatabaseTokenBackend(AbstractTokenBackend):
             OAuthError: The provider cannot refresh an expired token.
             ValueError: The stored access token cannot be decrypted.
         """
-        key = (asyncio.get_running_loop(), gateway_id, app_user_email)
-        lock = _refresh_locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            _refresh_locks[key] = lock
-        async with lock:
+        async with self._get_refresh_lock(gateway_id, app_user_email):
             return await self._get_user_token_details_locked(gateway_id, app_user_email, threshold_seconds)
 
     async def _get_user_token_details_locked(self, gateway_id: str, app_user_email: str, threshold_seconds: int) -> AccessTokenDetails | None:
@@ -246,7 +279,8 @@ class DatabaseTokenBackend(AbstractTokenBackend):
         if self._is_non_bearer(token_record):
             raise TokenReauthorizationRequired("Stored token is not a Bearer token")
         access_token = None
-        if self._is_token_expired(token_record, threshold_seconds) and token_record.refresh_token:
+        effective_threshold = compute_effective_refresh_threshold(token_record.expires_at, token_record.updated_at, threshold_seconds)
+        if self._is_token_expired(token_record, effective_threshold) and token_record.refresh_token:
             try:
                 access_token = await self._refresh_access_token(token_record, raise_errors=True)
             except OAuthInvalidGrantError as exc:
@@ -265,7 +299,7 @@ class DatabaseTokenBackend(AbstractTokenBackend):
         if access_token is None:
             if self._is_token_expired(token_record, 0):
                 raise TokenReauthorizationRequired()
-            access_token = await self.encryption.decrypt_secret_async(token_record.access_token) if self.encryption else token_record.access_token
+            access_token = await self._decrypt_access_token(token_record)
         if not access_token:
             raise ValueError("Stored access token cannot be decrypted")
         return AccessTokenDetails(access_token=access_token, expires_at=token_record.expires_at, scopes=token_record.scopes, token_type=token_record.token_type or "Bearer")
@@ -340,24 +374,72 @@ class DatabaseTokenBackend(AbstractTokenBackend):
                     SecurityValidator.sanitize_log_message(app_user_email),
                 )
 
-            # Check if token is expired or near expiration
-            if self._is_token_expired(token_record, threshold_seconds):
-                logger.info(
-                    "OAuth token expired for gateway %s, app user %s",
-                    SecurityValidator.sanitize_log_message(gateway_id),
-                    SecurityValidator.sanitize_log_message(app_user_email),
-                )
-                if token_record.refresh_token:
-                    # Attempt to refresh token
-                    new_token = await self._refresh_access_token(token_record)
+            # Check if token is expired or within the adaptive proactive-refresh window
+            effective_threshold = compute_effective_refresh_threshold(token_record.expires_at, token_record.updated_at, threshold_seconds)
+            if self._is_token_expired(token_record, effective_threshold):
+                if not token_record.refresh_token:
+                    if not self._is_token_expired(token_record, 0):
+                        logger.debug(
+                            "OAuth token near expiry without refresh_token for gateway %s, app user %s; returning current valid token",
+                            SecurityValidator.sanitize_log_message(gateway_id),
+                            SecurityValidator.sanitize_log_message(app_user_email),
+                        )
+                        return await self._decrypt_access_token(token_record)
+                    logger.info(
+                        "OAuth token expired with no refresh_token for gateway %s, app user %s",
+                        SecurityValidator.sanitize_log_message(gateway_id),
+                        SecurityValidator.sanitize_log_message(app_user_email),
+                    )
+                    return None
+
+                async with self._get_refresh_lock(gateway_id, app_user_email):
+                    # Re-read the latest row under lock to avoid duplicate refreshes
+                    token_record = self._select_token_record(gateway_id, app_user_email, for_update=True)
+                    if not token_record:
+                        return None
+
+                    effective_threshold = compute_effective_refresh_threshold(token_record.expires_at, token_record.updated_at, threshold_seconds)
+                    if not self._is_token_expired(token_record, effective_threshold):
+                        logger.debug(
+                            "OAuth token already refreshed by concurrent request for gateway %s, app user %s",
+                            SecurityValidator.sanitize_log_message(gateway_id),
+                            SecurityValidator.sanitize_log_message(app_user_email),
+                        )
+                        return await self._decrypt_access_token(token_record)
+
+                    if not token_record.refresh_token:
+                        if not self._is_token_expired(token_record, 0):
+                            return await self._decrypt_access_token(token_record)
+                        return None
+
+                    logger.info(
+                        "OAuth token near expiry or expired for gateway %s, app user %s (effective_threshold=%ss)",
+                        SecurityValidator.sanitize_log_message(gateway_id),
+                        SecurityValidator.sanitize_log_message(app_user_email),
+                        effective_threshold,
+                    )
+                    outcome_ctx = _last_refresh_outcome.set(None)
+                    try:
+                        new_token = await self._refresh_access_token(token_record)
+                        outcome = _last_refresh_outcome.get()
+                    finally:
+                        _last_refresh_outcome.reset(outcome_ctx)
+
                     if new_token:
                         return new_token
-                return None
+                    if outcome == "invalid_grant_deleted":
+                        return None
+                    if not self._is_token_expired(token_record, 0):
+                        logger.warning(
+                            "OAuth token refresh failed for gateway %s, app user %s; falling back to current unexpired access token",
+                            SecurityValidator.sanitize_log_message(gateway_id),
+                            SecurityValidator.sanitize_log_message(app_user_email),
+                        )
+                        return await self._decrypt_access_token(token_record)
+                    return None
 
             # Decrypt and return valid token
-            if self.encryption:
-                return await self.encryption.decrypt_secret_async(token_record.access_token)
-            return token_record.access_token
+            return await self._decrypt_access_token(token_record)
 
         except Exception as e:
             logger.error("Failed to retrieve OAuth token: %s", str(e))
@@ -422,7 +504,8 @@ class DatabaseTokenBackend(AbstractTokenBackend):
 
             # Determine status
             is_expired = self._is_token_expired(token_record, 0)
-            is_near_expiry = not is_expired and self._is_token_expired(token_record, 300)
+            near_threshold = compute_effective_refresh_threshold(token_record.expires_at, token_record.updated_at, 300)
+            is_near_expiry = not is_expired and self._is_token_expired(token_record, near_threshold)
 
             if is_expired:
                 status = "expired"
@@ -491,7 +574,8 @@ class DatabaseTokenBackend(AbstractTokenBackend):
                 continue
 
             is_expired = self._is_token_expired(token_record, 0)
-            is_near_expiry = not is_expired and self._is_token_expired(token_record, 300)
+            near_threshold = compute_effective_refresh_threshold(token_record.expires_at, token_record.updated_at, 300)
+            is_near_expiry = not is_expired and self._is_token_expired(token_record, near_threshold)
 
             if is_expired:
                 status = "expired"
@@ -600,10 +684,14 @@ class DatabaseTokenBackend(AbstractTokenBackend):
         Returns:
             New access token or None if refresh failed
         """
+        attempted_encrypted_refresh: str | None = None
+        attempted_refresh_token: str | None = None
         try:
             if not token_record.refresh_token:
                 logger.warning("No refresh token available for gateway %s", SecurityValidator.sanitize_log_message(token_record.gateway_id))
                 return None
+
+            attempted_encrypted_refresh = token_record.refresh_token
 
             # Get the gateway configuration
             gateway = self.db.query(Gateway).filter(Gateway.id == token_record.gateway_id).first()
@@ -633,8 +721,9 @@ class DatabaseTokenBackend(AbstractTokenBackend):
                 except Exception as e:
                     if raise_errors:
                         raise
-                    logger.error("Failed to decrypt refresh token: %s", str(e))
+                    logger.error("Failed to decrypt refresh token for gateway %s (%s)", SecurityValidator.sanitize_log_message(token_record.gateway_id), type(e).__name__)
                     return None
+            attempted_refresh_token = refresh_token
 
             # Decrypt client_secret if encryption is available.
             # Always attempt decryption rather than using an is_encrypted() heuristic.
@@ -679,7 +768,8 @@ class DatabaseTokenBackend(AbstractTokenBackend):
 
             # Update stored tokens with new values
             new_access_token = token_response["access_token"]
-            new_refresh_token = token_response.get("refresh_token", refresh_token)
+            rotated = "refresh_token" in token_response and bool(token_response.get("refresh_token")) and token_response.get("refresh_token") != refresh_token
+            new_refresh_token = token_response.get("refresh_token") or refresh_token
             expires_in = parse_expires_in(token_response)
 
             # Encrypt new tokens
@@ -693,6 +783,7 @@ class DatabaseTokenBackend(AbstractTokenBackend):
             token_record.access_token = encrypted_access
             token_record.refresh_token = encrypted_refresh
             now = datetime.now(timezone.utc)
+            effective_ttl = expires_in
             if expires_in is not None:
                 token_record.expires_at = now + timedelta(seconds=expires_in)
             else:
@@ -700,6 +791,7 @@ class DatabaseTokenBackend(AbstractTokenBackend):
                 preserved_ttl = compute_prior_ttl(token_record.expires_at, token_record.updated_at, token_record.gateway_id)
                 if preserved_ttl is not None:
                     token_record.expires_at = now + timedelta(seconds=preserved_ttl)
+                    effective_ttl = preserved_ttl
                 else:
                     logger.info(
                         "No expires_in on refresh response for gateway %s; no prior TTL to preserve",
@@ -710,30 +802,83 @@ class DatabaseTokenBackend(AbstractTokenBackend):
 
             self.db.commit()
             logger.info(
-                "Successfully refreshed token for gateway %s, user %s",
+                "Successfully refreshed token for gateway %s, user %s (expires_in=%s, effective_ttl=%s, refresh_token_rotated=%s)",
                 SecurityValidator.sanitize_log_message(token_record.gateway_id),
                 SecurityValidator.sanitize_log_message(token_record.app_user_email),
+                expires_in,
+                effective_ttl,
+                rotated,
             )
 
             return new_access_token
 
         except OAuthInvalidGrantError as e:
-            # RFC 6749 §5.2: invalid_grant is a permanent failure — the refresh
-            # token has been revoked, expired, or does not match the grant.
-            # OAuthInvalidGrantError is raised by OAuthManager only when the
-            # token endpoint explicitly returns {"error": "invalid_grant"}, so
-            # this match is based on structured type, not substring heuristics.
+            # RFC 6749 §5.2: invalid_grant is a permanent failure unless a concurrent
+            # worker already rotated and saved a newer refresh token.
+            error_code = getattr(e, "provider_error_code", None) or getattr(e, "error_code", "invalid_grant")
+            http_status = getattr(e, "status_code", None)
+
+            fresh_record = self._select_token_record(token_record.gateway_id, token_record.app_user_email, for_update=True)
+            if fresh_record is None:
+                logger.warning(
+                    "Refresh token returned invalid_grant for gateway %s, user %s (error_code=%s, http_status=%s), but stored row is already absent",
+                    SecurityValidator.sanitize_log_message(token_record.gateway_id),
+                    SecurityValidator.sanitize_log_message(token_record.app_user_email),
+                    error_code,
+                    http_status,
+                )
+                _last_refresh_outcome.set("invalid_grant_deleted")
+                if raise_errors:
+                    raise
+                return None
+
+            stored_refresh = getattr(fresh_record, "refresh_token", None)
+            if isinstance(stored_refresh, str) and attempted_encrypted_refresh is not None:
+                same_refresh_token = stored_refresh == attempted_encrypted_refresh
+                if not same_refresh_token and self.encryption and attempted_refresh_token is not None:
+                    try:
+                        same_refresh_token = await self.encryption.decrypt_secret_async(stored_refresh) == attempted_refresh_token
+                    except Exception:
+                        same_refresh_token = False
+                if not same_refresh_token:
+                    logger.warning(
+                        "Skipping token deletion after invalid_grant for gateway %s, user %s (error_code=%s, http_status=%s): refresh_token was updated by a concurrent refresh",
+                        SecurityValidator.sanitize_log_message(token_record.gateway_id),
+                        SecurityValidator.sanitize_log_message(token_record.app_user_email),
+                        error_code,
+                        http_status,
+                    )
+                    if not self._is_token_expired(fresh_record, 0):
+                        return await self._decrypt_access_token(fresh_record)
+                    if raise_errors:
+                        raise
+                    return None
+
+            target_record = fresh_record if isinstance(stored_refresh, str) else token_record
             logger.warning(
-                "Refresh token is permanently invalid for gateway %s (invalid_grant). Deleting token to force re-authorization. Error: %s",
-                token_record.gateway_id,
-                str(e),
+                "Refresh token is permanently invalid for gateway %s, user %s (error_code=%s, http_status=%s). Deleting token to force re-authorization.",
+                SecurityValidator.sanitize_log_message(token_record.gateway_id),
+                SecurityValidator.sanitize_log_message(token_record.app_user_email),
+                error_code,
+                http_status,
             )
-            self.db.delete(token_record)
-            self.db.commit()
+            try:
+                self.db.delete(target_record)
+                self.db.commit()
+            except StaleDataError:
+                self.db.rollback()
+                logger.warning(
+                    "Token row already removed concurrently during invalid_grant cleanup for gateway %s, user %s",
+                    SecurityValidator.sanitize_log_message(token_record.gateway_id),
+                    SecurityValidator.sanitize_log_message(token_record.app_user_email),
+                )
+            _last_refresh_outcome.set("invalid_grant_deleted")
             if raise_errors:
                 raise
             return None
         except OAuthError as e:
+            error_code = getattr(e, "provider_error_code", None) or getattr(e, "error_code", "oauth_error")
+            http_status = getattr(e, "status_code", None)
             if raise_errors:
                 raise
             # All other OAuth errors (invalid_client, invalid_request, network
@@ -741,16 +886,26 @@ class DatabaseTokenBackend(AbstractTokenBackend):
             # These are configuration or transient errors — NOT a permanent
             # token failure.  Preserve the token so a later retry can succeed.
             logger.error(
-                "Token refresh failed for gateway %s but error does not indicate invalid refresh token. Preserving token for retry. Error: %s",
-                token_record.gateway_id,
-                str(e),
+                "Token refresh failed for gateway %s, user %s (error_code=%s, http_status=%s, error_type=%s). Preserving token for retry.",
+                SecurityValidator.sanitize_log_message(token_record.gateway_id),
+                SecurityValidator.sanitize_log_message(token_record.app_user_email),
+                error_code,
+                http_status,
+                type(e).__name__,
             )
             return None
         except Exception as e:
+            http_status = getattr(getattr(e, "response", None), "status_code", None)
             if raise_errors:
                 raise
             # Non-OAuth errors (network, parsing, encryption, etc.)
-            logger.error("Unexpected error refreshing token for gateway %s: %s", token_record.gateway_id, str(e))
+            logger.error(
+                "Unexpected error refreshing token for gateway %s, user %s (http_status=%s, error_type=%s). Preserving token for retry.",
+                SecurityValidator.sanitize_log_message(token_record.gateway_id),
+                SecurityValidator.sanitize_log_message(token_record.app_user_email),
+                http_status,
+                type(e).__name__,
+            )
             # Preserve token - this is likely a transient or configuration issue
             return None
 

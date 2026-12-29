@@ -2615,6 +2615,8 @@ class OAuthManager:
                 token_data["resource"] = resource
 
         # Attempt token refresh with retries
+        last_status_code: Optional[int] = None
+        last_error_code: Optional[str] = None
         for attempt in range(self.max_retries):
             await self._refresh_client_assertion(token_data, runtime_credentials)
             try:
@@ -2624,7 +2626,11 @@ class OAuthManager:
 
                     # Validate required fields
                     if "access_token" not in token_response:
-                        raise OAuthError(f"No access_token in refresh response: {self._redact_token_response(token_response)}")
+                        raise OAuthError(
+                            f"No access_token in refresh response: {self._redact_token_response(token_response)}",
+                            status_code=response.status_code,
+                            provider_error_code="invalid_response",
+                        )
 
                     logger.info("Successfully refreshed OAuth token")
                     return token_response
@@ -2634,23 +2640,48 @@ class OAuthManager:
                 # responses, and HTML error pages can be unbounded — both leak via logs
                 # and OAuthError messages without this scrub.
                 parsed_error_response = self._parse_token_response(response)
+                raw_error_code = parsed_error_response.get("error")
+                safe_error_code = raw_error_code if isinstance(raw_error_code, str) and len(raw_error_code) <= 64 and self._OAUTH_KEY_RE.match(raw_error_code) else None
+                last_status_code = response.status_code
+                last_error_code = safe_error_code
 
                 if response.status_code in [400, 401]:
-                    error_code = parsed_error_response.get("error", "")
                     error_payload = self._redact_token_response(parsed_error_response)
-                    if error_code == "invalid_grant":
-                        raise OAuthInvalidGrantError(f"Refresh token permanently invalid (invalid_grant): {error_payload}")
-                    raise OAuthError(f"Refresh token invalid or expired: {error_payload}")
+                    if safe_error_code == "invalid_grant":
+                        raise OAuthInvalidGrantError(
+                            f"Refresh token permanently invalid (invalid_grant): {error_payload}",
+                            error_code="invalid_grant",
+                            status_code=response.status_code,
+                            provider_error_code="invalid_grant",
+                        )
+                    raise OAuthError(
+                        f"Refresh token invalid or expired: {error_payload}",
+                        error_code=safe_error_code or "oauth_error",
+                        status_code=response.status_code,
+                        provider_error_code=safe_error_code,
+                    )
                 error_payload = self._redact_token_response(parsed_error_response)
-                logger.warning("Token refresh failed with status %s: %s", response.status_code, error_payload)
+                logger.warning("Token refresh failed with status %s (error_code=%s): %s", response.status_code, safe_error_code or "none", error_payload)
 
             except httpx.HTTPError as e:
-                logger.warning("Token refresh attempt %s failed: %s", attempt + 1, str(e))
+                err_response = getattr(e, "response", None)
+                err_status = err_response.status_code if isinstance(err_response, httpx.Response) else None
+                logger.warning("Token refresh attempt %s failed (http_status=%s): %s", attempt + 1, err_status, type(e).__name__)
                 if attempt == self.max_retries - 1:
-                    raise OAuthError(f"Failed to refresh token after {self.max_retries} attempts: {unexpected_error_detail(e)}")
+                    raise OAuthError(
+                        f"Failed to refresh token after {self.max_retries} attempts: {unexpected_error_detail(e)}",
+                        error_code="token_url_unreachable",
+                        status_code=err_status,
+                        provider_error_code="network_error",
+                    )
                 await asyncio.sleep(2**attempt)  # Exponential backoff
 
-        raise OAuthError("Failed to refresh token after all retry attempts")
+        raise OAuthError(
+            "Failed to refresh token after all retry attempts",
+            error_code=last_error_code or "server_error",
+            status_code=last_status_code,
+            provider_error_code=last_error_code,
+        )
 
     def _extract_user_id(self, token_response: Dict[str, Any], credentials: Dict[str, Any]) -> str:
         """Extract user ID from token response.
@@ -2805,17 +2836,21 @@ class OAuthError(Exception):
         True
     """
 
-    def __init__(self, message: str, *, error_code: str = "oauth_error"):
+    def __init__(self, message: str, *, error_code: str = "oauth_error", status_code: Optional[int] = None, provider_error_code: Optional[str] = None):
         """Preserve safe structured failure evidence for callback consumers.
 
         Args:
             message: Internal error description.
             error_code: Allowlisted provider or internal error code.
+            status_code: HTTP status code from the OAuth provider response, if any.
+            provider_error_code: Sanitized RFC 6749 provider error code, if any.
         """
         super().__init__(message)
         failure = oauth_failure(error_code)
         self.error_code = failure.code
         self.reauthorization_required = failure.reauthorization_required
+        self.status_code = status_code
+        self.provider_error_code = provider_error_code
 
 
 class OAuthTokenExchangeError(OAuthError):

@@ -11,6 +11,7 @@ where server_id is SHA-256 hash of gateways.url (mcp_url).
 """
 
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import logging
 from collections import OrderedDict
@@ -27,9 +28,10 @@ from mcpgateway.db import Gateway
 from mcpgateway.services.oauth_manager import OAuthError, OAuthInvalidGrantError, OAuthManager, parse_expires_in
 
 from .base import AbstractTokenBackend, AccessTokenDetails, TokenReauthorizationRequired, TokenRecord, ValidationToken
-from .refresh_helpers import apply_omit_resource_and_normalize, check_private_gateway_access, compute_prior_ttl
+from .refresh_helpers import apply_omit_resource_and_normalize, check_private_gateway_access, compute_effective_refresh_threshold, compute_prior_ttl
 
 logger = logging.getLogger(__name__)
+_last_vault_refresh_outcome: ContextVar[str | None] = ContextVar("_vault_last_refresh_outcome", default=None)
 
 
 def _parse_expires_at(raw: str) -> datetime:
@@ -475,7 +477,8 @@ class VaultTokenBackend(AbstractTokenBackend):
             if token_type.lower() != "bearer":
                 raise TokenReauthorizationRequired("Stored token is not a Bearer token")
             expires_at = _parse_expires_at(data["expires_at"]) if data.get("expires_at") else None
-            if expires_at and (expires_at - datetime.now(timezone.utc)).total_seconds() < threshold_seconds and token.get("refresh_token"):
+            effective_threshold = compute_effective_refresh_threshold(expires_at, data.get("updated_at"), threshold_seconds)
+            if expires_at and (expires_at - datetime.now(timezone.utc)).total_seconds() < effective_threshold and token.get("refresh_token"):
                 try:
                     return await self._refresh_token_details(gateway_id, team_id, app_user_email, token["refresh_token"], data)
                 except OAuthInvalidGrantError as exc:
@@ -577,23 +580,50 @@ class VaultTokenBackend(AbstractTokenBackend):
             refresh_token = token_data.get("refresh_token")
             expires_at_str = data.get("expires_at")
 
-            # Check expiry and refresh if needed
+            # Check expiry and refresh if needed (using adaptive threshold for short-lived tokens)
             if expires_at_str:
-                expires_at = datetime.fromisoformat(expires_at_str.replace("Z", "+00:00"))
-                if (expires_at - datetime.now(timezone.utc)).total_seconds() < threshold_seconds:
+                expires_at = _parse_expires_at(expires_at_str)
+                effective_threshold = compute_effective_refresh_threshold(expires_at, data.get("updated_at"), threshold_seconds)
+                now = datetime.now(timezone.utc)
+                if (expires_at - now).total_seconds() < effective_threshold:
+                    if not refresh_token:
+                        if expires_at > now:
+                            logger.debug(
+                                "OAuth token near expiry without refresh_token in Vault for gateway %s, team=%s, user=%s; returning current valid token",
+                                SecurityValidator.sanitize_log_message(gateway_id),
+                                SecurityValidator.sanitize_log_message(team_id),
+                                SecurityValidator.sanitize_log_message(app_user_email),
+                            )
+                            return access_token
+                        return None
+
                     logger.info(
-                        "OAuth token near expiry for gateway %s, team=%s, user=%s",
+                        "OAuth token near expiry in Vault for gateway %s, team=%s, user=%s (effective_threshold=%ss)",
                         SecurityValidator.sanitize_log_message(gateway_id),
                         SecurityValidator.sanitize_log_message(team_id),
                         SecurityValidator.sanitize_log_message(app_user_email),
+                        effective_threshold,
                     )
-                    if refresh_token:
+                    outcome_ctx = _last_vault_refresh_outcome.set(None)
+                    try:
                         new_token = await self._refresh_access_token(gateway_id, team_id, app_user_email, refresh_token, data, threshold_seconds=threshold_seconds)
-                        if new_token:
-                            # Cache the freshly-refreshed token before returning
-                            self._write_token_cache(cache_key, new_token)
-                            return new_token
-                    return None  # Expired, no refresh available
+                        outcome = _last_vault_refresh_outcome.get()
+                    finally:
+                        _last_vault_refresh_outcome.reset(outcome_ctx)
+                    if new_token:
+                        # Cache the freshly-refreshed token before returning
+                        self._write_token_cache(cache_key, new_token)
+                        return new_token
+                    if outcome == "invalid_grant_deleted":
+                        return None
+                    if expires_at > datetime.now(timezone.utc):
+                        logger.warning(
+                            "OAuth token refresh failed in Vault for gateway %s, user %s; falling back to current unexpired access token",
+                            SecurityValidator.sanitize_log_message(gateway_id),
+                            SecurityValidator.sanitize_log_message(app_user_email),
+                        )
+                        return access_token
+                    return None  # Expired and refresh failed
 
             # Cache token (class-level OrderedDict — persists across requests).
             self._write_token_cache(cache_key, access_token)
@@ -724,11 +754,12 @@ class VaultTokenBackend(AbstractTokenBackend):
             # Determine status
             status = "valid"
             if expires_at_str:
-                expires_at = datetime.fromisoformat(expires_at_str.replace("Z", "+00:00"))
+                expires_at = _parse_expires_at(expires_at_str)
                 now = datetime.now(timezone.utc)
+                near_threshold = compute_effective_refresh_threshold(expires_at, updated_at_str, 300)
                 if expires_at <= now:
                     status = "expired"
-                elif (expires_at - now).total_seconds() < 300:
+                elif (expires_at - now).total_seconds() < near_threshold:
                     status = "near_expiry"
 
             return {
@@ -1093,16 +1124,20 @@ class VaultTokenBackend(AbstractTokenBackend):
                             SecurityValidator.sanitize_log_message(app_user_email),
                         )
                         return fresh_token
-                    fresh_expires = datetime.fromisoformat(fresh_expires_str.replace("Z", "+00:00"))
-                    # Use the same threshold that triggered the refresh so the
-                    # guard window is consistent with the trigger window.
-                    if (fresh_expires - datetime.now(timezone.utc)).total_seconds() >= threshold_seconds:
+                    fresh_expires = _parse_expires_at(fresh_expires_str)
+                    fresh_threshold = compute_effective_refresh_threshold(fresh_expires, fresh_data.get("updated_at"), threshold_seconds)
+                    # Use the adaptive threshold consistent with the trigger window.
+                    if (fresh_expires - datetime.now(timezone.utc)).total_seconds() >= fresh_threshold:
                         logger.debug(
                             "Token already refreshed by a concurrent waiter for gateway %s, user %s",
                             SecurityValidator.sanitize_log_message(gateway_id),
                             SecurityValidator.sanitize_log_message(app_user_email),
                         )
                         return fresh_token
+                    latest_refresh = fresh_data.get("token", {}).get("refresh_token")
+                    if latest_refresh:
+                        refresh_token = latest_refresh
+                        vault_data = fresh_data
 
             return await self._do_refresh_access_token(gateway_id, team_id, app_user_email, refresh_token, vault_data)
 
@@ -1131,35 +1166,71 @@ class VaultTokenBackend(AbstractTokenBackend):
             return details.access_token
 
         except OAuthInvalidGrantError as e:
-            # RFC 6749 §5.2: invalid_grant is a permanent failure — the refresh
-            # token has been revoked, expired, or does not match the grant.
-            # OAuthInvalidGrantError is raised by OAuthManager only when the
-            # token endpoint explicitly returns {"error": "invalid_grant"}, so
-            # this match is based on structured type, not substring heuristics.
+            # RFC 6749 §5.2: invalid_grant is a permanent failure unless another
+            # worker already rotated and saved a newer refresh token.
+            error_code = getattr(e, "provider_error_code", None) or getattr(e, "error_code", "invalid_grant")
+            http_status = getattr(e, "status_code", None)
+            try:
+                mcp_url_check = self._resolve_mcp_url(gateway_id)
+                path_check = self._construct_vault_path(team_id, mcp_url_check, app_user_email)
+                latest_result = await self._vault_request("GET", path_check)
+                if isinstance(latest_result, dict) and isinstance(latest_result.get("data"), dict):
+                    latest_data = latest_result["data"].get("data")
+                    if isinstance(latest_data, dict):
+                        latest_token_dict = latest_data.get("token")
+                        if isinstance(latest_token_dict, dict):
+                            latest_refresh = latest_token_dict.get("refresh_token")
+                            if isinstance(latest_refresh, str) and latest_refresh and latest_refresh != refresh_token:
+                                logger.warning(
+                                    "Skipping Vault token deletion after invalid_grant for gateway %s, user %s (error_code=%s, http_status=%s): refresh_token was updated concurrently",
+                                    SecurityValidator.sanitize_log_message(gateway_id),
+                                    SecurityValidator.sanitize_log_message(app_user_email),
+                                    error_code,
+                                    http_status,
+                                )
+                                latest_access = latest_token_dict.get("access_token")
+                                latest_exp_str = latest_data.get("expires_at")
+                                if latest_access and (not latest_exp_str or _parse_expires_at(latest_exp_str) > datetime.now(timezone.utc)):
+                                    return latest_access
+                                return None
+            except Exception:
+                pass
+
             logger.warning(
-                "Refresh token is permanently invalid for gateway %s (invalid_grant). Deleting token to force re-authorization. Error: %s",
+                "Refresh token is permanently invalid for gateway %s, user %s (error_code=%s, http_status=%s). Deleting token to force re-authorization.",
                 SecurityValidator.sanitize_log_message(gateway_id),
-                str(e),
+                SecurityValidator.sanitize_log_message(app_user_email),
+                error_code,
+                http_status,
             )
             await self.revoke_user_tokens(gateway_id, team_id, app_user_email)
+            _last_vault_refresh_outcome.set("invalid_grant_deleted")
             return None
         except OAuthError as e:
+            error_code = getattr(e, "provider_error_code", None) or getattr(e, "error_code", "oauth_error")
+            http_status = getattr(e, "status_code", None)
             # All other OAuth errors (invalid_client, invalid_request, network
             # failures wrapped as OAuthError, etc.).
             # These are configuration or transient errors — NOT a permanent
             # token failure.  Preserve the token so a later retry can succeed.
             logger.error(
-                "Token refresh failed for gateway %s but error does not indicate invalid refresh token. Preserving token for retry. Error: %s",
+                "Token refresh failed in Vault for gateway %s, user %s (error_code=%s, http_status=%s, error_type=%s). Preserving token for retry.",
                 SecurityValidator.sanitize_log_message(gateway_id),
-                str(e),
+                SecurityValidator.sanitize_log_message(app_user_email),
+                error_code,
+                http_status,
+                type(e).__name__,
             )
             return None
         except Exception as e:
+            http_status = getattr(getattr(e, "response", None), "status_code", None)
             # Non-OAuth errors (network, parsing, Vault connectivity, etc.)
             logger.error(
-                "Unexpected error refreshing token in Vault for gateway %s: %s",
+                "Unexpected error refreshing token in Vault for gateway %s, user %s (http_status=%s, error_type=%s). Preserving token for retry.",
                 SecurityValidator.sanitize_log_message(gateway_id),
-                str(e),
+                SecurityValidator.sanitize_log_message(app_user_email),
+                http_status,
+                type(e).__name__,
             )
             # Preserve token - this is likely a transient or configuration issue
             return None
@@ -1254,8 +1325,10 @@ class VaultTokenBackend(AbstractTokenBackend):
 
         # Extract new tokens
         new_access_token = token_response["access_token"]
-        new_refresh_token = token_response.get("refresh_token", refresh_token)
-        expires_in = parse_expires_in(token_response)
+        rotated = "refresh_token" in token_response and bool(token_response.get("refresh_token")) and token_response.get("refresh_token") != refresh_token
+        new_refresh_token = token_response.get("refresh_token") or refresh_token
+        raw_expires_in = parse_expires_in(token_response)
+        expires_in = raw_expires_in
 
         # PR #5244: Preserve prior TTL if refresh response omits expires_in
         if expires_in is None:
@@ -1288,9 +1361,12 @@ class VaultTokenBackend(AbstractTokenBackend):
         )
 
         logger.info(
-            "Successfully refreshed token in Vault for gateway %s, user %s",
+            "Successfully refreshed token in Vault for gateway %s, user %s (expires_in=%s, effective_ttl=%s, refresh_token_rotated=%s)",
             SecurityValidator.sanitize_log_message(gateway_id),
             SecurityValidator.sanitize_log_message(app_user_email),
+            raw_expires_in,
+            expires_in,
+            rotated,
         )
 
         return AccessTokenDetails(access_token=stored.access_token, expires_at=stored.expires_at, scopes=stored.scopes, token_type=stored.token_type)

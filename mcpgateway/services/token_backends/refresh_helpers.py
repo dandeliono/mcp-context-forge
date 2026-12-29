@@ -20,6 +20,75 @@ from .base import normalize_resource_url
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MIN_REFRESH_THRESHOLD_SECONDS = 10
+
+
+def _parse_utc_timestamp(value: datetime | str | None) -> datetime | None:
+    """Parse a datetime or ISO-8601 string and normalize it to UTC.
+
+    Args:
+        value: Timestamp to normalize.
+
+    Returns:
+        Timezone-aware UTC datetime, or None when absent or unsupported.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    elif isinstance(value, datetime):
+        parsed = value
+    else:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def compute_effective_refresh_threshold(
+    expires_at: datetime | str | None,
+    updated_at: datetime | str | None,
+    threshold_seconds: int,
+    *,
+    min_threshold_seconds: int = DEFAULT_MIN_REFRESH_THRESHOLD_SECONDS,
+) -> int:
+    """Compute an adaptive refresh lead window from a token's issued lifetime.
+
+    Long-lived tokens keep ``threshold_seconds`` (for example 300s). Short-lived
+    tokens scale down to one-fifth of their issued lifetime (``expires_at -
+    updated_at``), bounded below by ``min_threshold_seconds`` and above by half
+    the lifetime so freshly issued tokens do not trigger immediate re-refresh.
+
+    Args:
+        expires_at: Token expiration timestamp (datetime or ISO-8601 string).
+        updated_at: Token issuance or last refresh timestamp.
+        threshold_seconds: Configured maximum proactive-refresh window in seconds.
+        min_threshold_seconds: Minimum lead window when token lifetime permits.
+
+    Returns:
+        Effective refresh threshold in seconds.
+    """
+    if threshold_seconds <= 0:
+        return 0
+    if not expires_at or not updated_at:
+        return threshold_seconds
+    try:
+        exp_dt = _parse_utc_timestamp(expires_at)
+        upd_dt = _parse_utc_timestamp(updated_at)
+        if exp_dt is None or upd_dt is None:
+            return threshold_seconds
+        ttl = int((exp_dt - upd_dt).total_seconds())
+        if ttl <= 0:
+            return threshold_seconds
+    except (ValueError, AttributeError, TypeError):
+        return threshold_seconds
+
+    if ttl <= 1:
+        return 0
+    proportional = ttl // 5
+    bounded = min(max(min_threshold_seconds, proportional), ttl // 2)
+    return min(threshold_seconds, bounded)
+
 
 def check_private_gateway_access(
     gateway_visibility: str | None,

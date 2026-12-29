@@ -417,7 +417,12 @@ async def test_token_details_return_token_and_metadata(backend_no_encryption, mo
 @pytest.mark.asyncio
 async def test_token_details_serialize_concurrent_refreshes(backend_no_encryption, mock_db):
     """Concurrent requests use the refreshed token after the first refresh."""
-    record = _make_token_record(access_token="old", expires_at=datetime.now(timezone.utc) + timedelta(seconds=30))
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="old",
+        updated_at=now - timedelta(hours=1),
+        expires_at=now + timedelta(seconds=30),
+    )
     mock_db.execute.return_value.scalar_one_or_none.return_value = record
     started = asyncio.Event()
     release = asyncio.Event()
@@ -426,7 +431,8 @@ async def test_token_details_serialize_concurrent_refreshes(backend_no_encryptio
         started.set()
         await release.wait()
         token_record.access_token = "new"
-        token_record.expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+        token_record.updated_at = datetime.now(timezone.utc)
+        token_record.expires_at = token_record.updated_at + timedelta(hours=1)
         return "new"
 
     with patch.object(backend_no_encryption, "_refresh_access_token", new=AsyncMock(side_effect=refresh)) as refresh_mock:
@@ -446,7 +452,12 @@ async def test_token_details_serialize_concurrent_refreshes(backend_no_encryptio
 @pytest.mark.parametrize("expired", [False, True])
 async def test_token_details_keep_valid_token_when_refresh_fails(backend_no_encryption, mock_db, error, expired):
     """A transient refresh failure preserves the current usable access token."""
-    record = _make_token_record(access_token="still-valid", expires_at=datetime.now(timezone.utc) + timedelta(seconds=-60 if expired else 60))
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="still-valid",
+        updated_at=now - timedelta(hours=1),
+        expires_at=now + timedelta(seconds=-60 if expired else 60),
+    )
     mock_db.execute.return_value.scalar_one_or_none.return_value = record
     with patch.object(backend_no_encryption, "_refresh_access_token", new=AsyncMock(side_effect=error)):
         if expired:
@@ -790,8 +801,9 @@ async def test_get_token_info_bulk_single_query_mixed_results(backend_with_encry
 @pytest.mark.asyncio
 async def test_get_token_info_bulk_marks_expired_and_near_expiry(backend_with_encryption, mock_db):
     """Status classification (expired/near_expiry/valid) matches the single-item get_token_info()."""
-    expired = _make_token_record(gateway_id="gw-expired", expires_at=datetime.now(timezone.utc) - timedelta(seconds=10))
-    near_expiry = _make_token_record(gateway_id="gw-near", expires_at=datetime.now(timezone.utc) + timedelta(seconds=60))
+    now = datetime.now(timezone.utc)
+    expired = _make_token_record(gateway_id="gw-expired", updated_at=now - timedelta(hours=1), expires_at=now - timedelta(seconds=10))
+    near_expiry = _make_token_record(gateway_id="gw-near", updated_at=now - timedelta(hours=1), expires_at=now + timedelta(seconds=60))
     mock_db.execute.return_value.scalars.return_value.all.return_value = [expired, near_expiry]
 
     result = await backend_with_encryption.get_token_info_bulk(gateway_ids=["gw-expired", "gw-near"], team_id="team-1", app_user_email="user@test.com")
@@ -1370,3 +1382,252 @@ async def test_validation_token_rejects_unusable_credentials(backend_with_encryp
     if token_type == "Basic":
         backend.encryption.decrypt_secret_async.assert_not_called()
     backend.db.commit.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Short-lived token adaptive threshold, concurrent refresh lock, CAS invalid_grant,
+# fallback on unexpired token, and redacted diagnostic logs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_user_token_short_lived_288s_fresh_does_not_refresh(backend_no_encryption, mock_db):
+    """A freshly issued 288s token (IBKR-like) does not trigger immediate refresh with default 300s threshold."""
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="fresh-288s-token",
+        refresh_token="rt-288s",
+        updated_at=now,
+        expires_at=now + timedelta(seconds=288),
+    )
+    mock_db.execute.return_value.scalar_one_or_none.return_value = record
+
+    with patch.object(backend_no_encryption, "_refresh_access_token", new_callable=AsyncMock) as mock_refresh:
+        token = await backend_no_encryption.get_user_token("gw-1", "team-1", "user@test.com", threshold_seconds=300)
+
+    assert token == "fresh-288s-token"
+    mock_refresh.assert_not_called()
+
+    # Token info status should also report valid (not permanently near_expiry)
+    info = await backend_no_encryption.get_token_info("gw-1", "team-1", "user@test.com")
+    assert info is not None
+    assert info["status"] == "valid"
+
+
+@pytest.mark.asyncio
+async def test_get_user_token_short_lived_288s_refreshes_within_one_fifth_window(backend_no_encryption, mock_db):
+    """A 288s token triggers refresh once remaining lifetime drops inside the ~57s adaptive window."""
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="aging-288s-token",
+        refresh_token="rt-288s",
+        updated_at=now - timedelta(seconds=240),
+        expires_at=now + timedelta(seconds=48),
+    )
+    mock_db.execute.return_value.scalar_one_or_none.return_value = record
+
+    with patch.object(backend_no_encryption, "_refresh_access_token", new_callable=AsyncMock, return_value="rotated-288s-token") as mock_refresh:
+        token = await backend_no_encryption.get_user_token("gw-1", "team-1", "user@test.com", threshold_seconds=300)
+
+    assert token == "rotated-288s-token"
+    mock_refresh.assert_awaited_once_with(record)
+
+
+@pytest.mark.asyncio
+async def test_get_user_token_concurrent_calls_refresh_once_without_deleting_row(backend_no_encryption, mock_db):
+    """Concurrent get_user_token() calls serialize under _refresh_locks, refresh once, and keep the row."""
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="old-token",
+        refresh_token="rt-old",
+        updated_at=now - timedelta(seconds=240),
+        expires_at=now + timedelta(seconds=48),
+    )
+    mock_db.execute.return_value.scalar_one_or_none.return_value = record
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_refresh(token_record):
+        started.set()
+        await release.wait()
+        refreshed_now = datetime.now(timezone.utc)
+        token_record.access_token = "new-288s-token"
+        token_record.refresh_token = "rt-new"
+        token_record.updated_at = refreshed_now
+        token_record.expires_at = refreshed_now + timedelta(seconds=288)
+        return "new-288s-token"
+
+    with patch.object(backend_no_encryption, "_refresh_access_token", new=AsyncMock(side_effect=fake_refresh)) as mock_refresh:
+        t1 = asyncio.create_task(backend_no_encryption.get_user_token("gw-1", "team-1", "user@test.com", threshold_seconds=300))
+        await started.wait()
+        t2 = asyncio.create_task(backend_no_encryption.get_user_token("gw-1", "team-1", "user@test.com", threshold_seconds=300))
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(t1, t2)
+
+    assert results == ["new-288s-token", "new-288s-token"]
+    mock_refresh.assert_awaited_once()
+    mock_db.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_invalid_grant_skips_delete_when_concurrent_refresh_updated_row(backend_no_encryption, mock_db):
+    """If another worker rotated refresh_token before invalid_grant arrived, do not delete the newer row."""
+    from mcpgateway.services.oauth_manager import OAuthInvalidGrantError
+
+    now = datetime.now(timezone.utc)
+    stale_record = _make_token_record(
+        access_token="old-token",
+        refresh_token="rt-old-secret",
+        updated_at=now - timedelta(seconds=240),
+        expires_at=now + timedelta(seconds=48),
+    )
+    newer_record = _make_token_record(
+        access_token="concurrent-fresh-token",
+        refresh_token="rt-rotated-secret",
+        updated_at=now,
+        expires_at=now + timedelta(seconds=288),
+    )
+
+    mock_gateway = MagicMock()
+    mock_gateway.oauth_config = {"client_id": "cid", "token_url": "https://api.ibkr.com/oauth2/api/v1/token"}
+    mock_gateway.visibility = "public"
+    mock_gateway.url = "https://api.ibkr.com/v1/api/mcp-public"
+    mock_gateway.ca_certificate = None
+    mock_gateway.client_cert = None
+    mock_gateway.client_key = None
+    mock_db.query.return_value.filter.return_value.first.return_value = mock_gateway
+    mock_db.execute.return_value.scalar_one_or_none.return_value = newer_record
+
+    with patch("mcpgateway.services.token_backends.db_backend.OAuthManager") as mock_oauth_cls:
+        mock_oauth = AsyncMock()
+        mock_oauth.refresh_token.side_effect = OAuthInvalidGrantError(
+            "invalid_grant",
+            error_code="invalid_grant",
+            status_code=400,
+            provider_error_code="invalid_grant",
+        )
+        mock_oauth_cls.return_value = mock_oauth
+
+        result = await backend_no_encryption._refresh_access_token(stale_record)
+
+    assert result == "concurrent-fresh-token"
+    mock_db.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_user_token_unexpired_falls_back_on_transient_refresh_failure(backend_no_encryption, mock_db):
+    """When access_token is still unexpired (now < expires_at), transient refresh failure falls back to it."""
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="still-valid-token",
+        refresh_token="rt-1",
+        updated_at=now - timedelta(seconds=250),
+        expires_at=now + timedelta(seconds=38),
+    )
+    mock_db.execute.return_value.scalar_one_or_none.return_value = record
+
+    mock_gateway = MagicMock()
+    mock_gateway.oauth_config = {"client_id": "cid", "token_url": "https://api.ibkr.com/oauth2/api/v1/token"}
+    mock_gateway.visibility = "public"
+    mock_gateway.url = "https://api.ibkr.com/v1/api/mcp-public"
+    mock_gateway.ca_certificate = None
+    mock_gateway.client_cert = None
+    mock_gateway.client_key = None
+    mock_db.query.return_value.filter.return_value.first.return_value = mock_gateway
+
+    with patch("mcpgateway.services.token_backends.db_backend.OAuthManager") as mock_oauth_cls:
+        mock_oauth = AsyncMock()
+        mock_oauth.refresh_token.side_effect = OAuthError(
+            "Failed to refresh token after all retry attempts",
+            error_code="server_error",
+            status_code=503,
+            provider_error_code="temporarily_unavailable",
+        )
+        mock_oauth_cls.return_value = mock_oauth
+
+        with patch("mcpgateway.services.token_backends.db_backend.logger") as mock_logger:
+            token = await backend_no_encryption.get_user_token("gw-1", "team-1", "user@test.com", threshold_seconds=300)
+
+    assert token == "still-valid-token"
+    mock_db.delete.assert_not_called()
+    error_messages = " ".join(str(call) for call in mock_logger.error.call_args_list)
+    assert "temporarily_unavailable" in error_messages
+    assert "503" in error_messages
+    assert "still-valid-token" not in error_messages
+    assert "rt-1" not in error_messages
+
+
+@pytest.mark.asyncio
+async def test_get_user_token_unexpired_without_refresh_token_returns_current_token(backend_no_encryption, mock_db):
+    """When near expiry without a refresh_token but not truly expired, return current access_token."""
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="no-rt-still-valid",
+        refresh_token=None,
+        updated_at=now - timedelta(seconds=250),
+        expires_at=now + timedelta(seconds=38),
+    )
+    mock_db.execute.return_value.scalar_one_or_none.return_value = record
+
+    token = await backend_no_encryption.get_user_token("gw-1", "team-1", "user@test.com", threshold_seconds=300)
+
+    assert token == "no-rt-still-valid"
+
+
+@pytest.mark.asyncio
+async def test_get_user_token_truly_expired_returns_none_when_refresh_fails(backend_no_encryption, mock_db):
+    """When truly expired (now >= expires_at) and refresh fails transiently, return None."""
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="expired-token",
+        refresh_token="rt-1",
+        updated_at=now - timedelta(seconds=350),
+        expires_at=now - timedelta(seconds=10),
+    )
+    mock_db.execute.return_value.scalar_one_or_none.return_value = record
+
+    with patch.object(backend_no_encryption, "_refresh_access_token", new_callable=AsyncMock, return_value=None):
+        token = await backend_no_encryption.get_user_token("gw-1", "team-1", "user@test.com", threshold_seconds=300)
+
+    assert token is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_success_logs_expires_in_without_leaking_tokens(backend_no_encryption, mock_db):
+    """Refresh success logs expires_in and rotation flag without ever logging token values."""
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="old-secret-access",
+        refresh_token="old-secret-refresh",
+        updated_at=now - timedelta(seconds=240),
+        expires_at=now + timedelta(seconds=48),
+    )
+    mock_gateway = MagicMock()
+    mock_gateway.oauth_config = {"client_id": "cid", "token_url": "https://api.ibkr.com/oauth2/api/v1/token"}
+    mock_gateway.visibility = "public"
+    mock_gateway.url = "https://api.ibkr.com/v1/api/mcp-public"
+    mock_gateway.ca_certificate = None
+    mock_gateway.client_cert = None
+    mock_gateway.client_key = None
+    mock_db.query.return_value.filter.return_value.first.return_value = mock_gateway
+
+    with patch("mcpgateway.services.token_backends.db_backend.OAuthManager") as mock_oauth_cls:
+        mock_oauth = AsyncMock()
+        mock_oauth.refresh_token.return_value = {
+            "access_token": "brand-new-secret-access",
+            "refresh_token": "brand-new-secret-refresh",
+            "expires_in": 288,
+        }
+        mock_oauth_cls.return_value = mock_oauth
+
+        with patch("mcpgateway.services.token_backends.db_backend.logger") as mock_logger:
+            result = await backend_no_encryption._refresh_access_token(record)
+
+    assert result == "brand-new-secret-access"
+    info_messages = " ".join(str(call) for call in mock_logger.info.call_args_list)
+    assert "288" in info_messages
+    assert "brand-new-secret-access" not in info_messages
+    assert "brand-new-secret-refresh" not in info_messages
+    assert "old-secret-refresh" not in info_messages
