@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 # First-Party
 from mcpgateway.common.oauth import CLIENT_ASSERTION_TYPE_JWT_BEARER, MAX_CLIENT_ASSERTION_TTL_SECONDS
-from mcpgateway.services.oauth_manager import OAuthError, OAuthManager, OAuthTokenExchangeError, parse_expires_in
+from mcpgateway.services.oauth_manager import OAuthError, OAuthInvalidGrantError, OAuthManager, OAuthTokenExchangeError, parse_expires_in
 
 
 def _isolated_client(mock_client, captured_kwargs=None):
