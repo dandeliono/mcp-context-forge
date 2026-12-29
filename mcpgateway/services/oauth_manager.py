@@ -2701,7 +2701,7 @@ class OAuthManager:
                     )
                     raise OAuthError(
                         f"Token refresh interrupted after sending request: {type(e).__name__}",
-                        error_code="token_refresh_timeout",
+                        error_code="token_url_unreachable",
                         status_code=err_status,
                         provider_error_code=type(e).__name__,
                     ) from e

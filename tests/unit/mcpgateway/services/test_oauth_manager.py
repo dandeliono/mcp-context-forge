@@ -1353,7 +1353,8 @@ async def test_refresh_token_skips_retry_after_request_sent(oauth_manager, exc):
         with pytest.raises(OAuthError) as exc_info:
             await oauth_manager.refresh_token("old-rt", {"client_id": "cid", "token_url": "https://auth/token"})
 
-    assert exc_info.value.error_code == "token_refresh_timeout"
+    assert exc_info.value.error_code == "token_url_unreachable"
+    assert exc_info.value.provider_error_code == type(exc).__name__
     assert not isinstance(exc_info.value, OAuthInvalidGrantError)
     assert mock_client.post.await_count == 1
     sleep_mock.assert_not_awaited()

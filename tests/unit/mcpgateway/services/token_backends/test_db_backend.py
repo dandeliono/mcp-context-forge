@@ -1709,6 +1709,7 @@ async def test_detached_refresh_persists_after_caller_session_closed():
                 transport="STREAMABLEHTTP",
                 auth_type="oauth",
                 oauth_config={"client_id": "cid", "token_url": "https://api.ibkr.com/oauth2/api/v1/token"},
+                capabilities={},
                 visibility="public",
             )
         )
@@ -1803,6 +1804,7 @@ async def test_detached_refresh_cas_skips_overwrite_and_deleted_row():
                 transport="STREAMABLEHTTP",
                 auth_type="oauth",
                 oauth_config={"client_id": "cid", "token_url": "https://api.ibkr.com/oauth2/api/v1/token"},
+                capabilities={},
                 visibility="public",
             )
         )
