@@ -1148,14 +1148,8 @@ class DatabaseTokenBackend(AbstractTokenBackend):
         """
         attempted_encrypted_refresh = snapshot["attempted_encrypted_refresh"]
         with fresh_db_session() as write_db:
-            fresh_record = (
-                write_db.execute(
-                    select(OAuthToken)
-                    .where(OAuthToken.gateway_id == gateway_id, OAuthToken.app_user_email == app_user_email)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                ).scalar_one_or_none()
-            )
+            statement = select(OAuthToken).where(OAuthToken.gateway_id == gateway_id, OAuthToken.app_user_email == app_user_email).with_for_update().execution_options(populate_existing=True)
+            fresh_record = write_db.execute(statement).scalar_one_or_none()
             if fresh_record is None:
                 logger.warning(
                     "Skipping token write after refresh for gateway %s, user %s: token row was deleted concurrently",
@@ -1228,14 +1222,8 @@ class DatabaseTokenBackend(AbstractTokenBackend):
         error_code = getattr(error, "provider_error_code", None) or getattr(error, "error_code", "invalid_grant")
         http_status = getattr(error, "status_code", None)
         with fresh_db_session() as write_db:
-            fresh_record = (
-                write_db.execute(
-                    select(OAuthToken)
-                    .where(OAuthToken.gateway_id == gateway_id, OAuthToken.app_user_email == app_user_email)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                ).scalar_one_or_none()
-            )
+            statement = select(OAuthToken).where(OAuthToken.gateway_id == gateway_id, OAuthToken.app_user_email == app_user_email).with_for_update().execution_options(populate_existing=True)
+            fresh_record = write_db.execute(statement).scalar_one_or_none()
             if fresh_record is None:
                 logger.warning(
                     "Refresh token returned invalid_grant for gateway %s, user %s (error_code=%s, http_status=%s), but stored row is already absent",
