@@ -16,7 +16,7 @@ import hashlib
 import logging
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import quote
 
 import httpx
@@ -24,13 +24,15 @@ from sqlalchemy.orm import Session
 
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import Settings
-from mcpgateway.db import Gateway
+from mcpgateway.db import Gateway, fresh_db_session
 from mcpgateway.services.oauth_manager import OAuthError, OAuthInvalidGrantError, OAuthManager, parse_expires_in
 
 from .base import AbstractTokenBackend, AccessTokenDetails, TokenReauthorizationRequired, TokenRecord, ValidationToken
 from .refresh_helpers import apply_omit_resource_and_normalize, check_private_gateway_access, compute_effective_refresh_threshold, compute_prior_ttl
 
 logger = logging.getLogger(__name__)
+_VaultRefreshResult = tuple[Optional[str], Optional[str], Optional[BaseException]]
+_vault_inflight_refreshes: dict[tuple[asyncio.AbstractEventLoop, str, str | None, str], asyncio.Task[_VaultRefreshResult]] = {}
 _last_vault_refresh_outcome: ContextVar[str | None] = ContextVar("_vault_last_refresh_outcome", default=None)
 
 
@@ -1071,6 +1073,97 @@ class VaultTokenBackend(AbstractTokenBackend):
                 VaultTokenBackend._refresh_locks[key] = asyncio.Lock()
             return VaultTokenBackend._refresh_locks[key]
 
+    def _build_oauth_manager(self) -> OAuthManager:
+        """Build an OAuthManager using configured timeout and retry settings.
+
+        Returns:
+            Configured OAuthManager instance.
+        """
+        raw_timeout = getattr(self.settings, "oauth_request_timeout", 30)
+        raw_retries = getattr(self.settings, "oauth_max_retries", 3)
+        request_timeout = int(raw_timeout) if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0 else 30
+        max_retries = raw_retries if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) and raw_retries > 0 else 3
+        return OAuthManager(request_timeout=request_timeout, max_retries=max_retries)
+
+    def _load_gateway_for_refresh(self, gateway_id: str) -> Gateway | None:
+        """Load gateway metadata using a short-lived session when using real SQLAlchemy sessions.
+
+        Args:
+            gateway_id: Gateway identifier.
+
+        Returns:
+            Gateway record or None.
+        """
+        if isinstance(self.db, Session):
+            with fresh_db_session() as read_db:
+                gateway = read_db.query(Gateway).filter(Gateway.id == gateway_id).first()
+                if gateway is not None:
+                    read_db.expunge(gateway)
+                return gateway
+        return self.db.query(Gateway).filter(Gateway.id == gateway_id).first()
+
+    async def _run_refresh_with_lock(
+        self,
+        gateway_id: str,
+        team_id: str,
+        app_user_email: str,
+        refresh_token: str,
+        vault_data: dict,
+        threshold_seconds: int = 300,
+    ) -> _VaultRefreshResult:
+        """Execute a locked Vault refresh and return the outcome tuple.
+
+        Args:
+            gateway_id: Gateway ID.
+            team_id: Team identifier.
+            app_user_email: ContextForge user email.
+            refresh_token: Plain-text refresh token.
+            vault_data: Current Vault token data.
+            threshold_seconds: Near-expiry threshold in seconds.
+
+        Returns:
+            Tuple of ``(new_access_token, outcome, error)``.
+        """
+        outcome_ctx = _last_vault_refresh_outcome.set(None)
+        try:
+            lock = await self._get_refresh_lock(gateway_id, team_id, app_user_email)
+            async with lock:
+                mcp_url_check = self._resolve_mcp_url(gateway_id)
+                path_check = self._construct_vault_path(team_id, mcp_url_check, app_user_email)
+                fresh_result = await self._vault_request("GET", path_check)
+                if fresh_result and "data" in fresh_result:
+                    fresh_data = fresh_result["data"]["data"]
+                    fresh_token = fresh_data.get("token", {}).get("access_token")
+                    fresh_expires_str = fresh_data.get("expires_at")
+                    if fresh_token:
+                        if not fresh_expires_str:
+                            logger.debug(
+                                "Token already refreshed (no expiry) by a concurrent waiter for gateway %s, user %s",
+                                SecurityValidator.sanitize_log_message(gateway_id),
+                                SecurityValidator.sanitize_log_message(app_user_email),
+                            )
+                            return (fresh_token, None, None)
+                        fresh_expires = _parse_expires_at(fresh_expires_str)
+                        fresh_threshold = compute_effective_refresh_threshold(fresh_expires, fresh_data.get("updated_at"), threshold_seconds)
+                        if (fresh_expires - datetime.now(timezone.utc)).total_seconds() >= fresh_threshold:
+                            logger.debug(
+                                "Token already refreshed by a concurrent waiter for gateway %s, user %s",
+                                SecurityValidator.sanitize_log_message(gateway_id),
+                                SecurityValidator.sanitize_log_message(app_user_email),
+                            )
+                            return (fresh_token, None, None)
+                        latest_refresh = fresh_data.get("token", {}).get("refresh_token")
+                        if latest_refresh:
+                            refresh_token = latest_refresh
+                            vault_data = fresh_data
+
+                new_token = await self._do_refresh_access_token(gateway_id, team_id, app_user_email, refresh_token, vault_data)
+                return (new_token, _last_vault_refresh_outcome.get(), None)
+        except Exception as exc:
+            return (None, _last_vault_refresh_outcome.get(), exc)
+        finally:
+            _last_vault_refresh_outcome.reset(outcome_ctx)
+
     async def _refresh_access_token(
         self,
         gateway_id: str,
@@ -1080,12 +1173,11 @@ class VaultTokenBackend(AbstractTokenBackend):
         vault_data: dict,
         threshold_seconds: int = 300,
     ) -> str | None:
-        """Refresh an expired access token using refresh token.
+        """Refresh an expired access token using a shielded single-flight task.
 
-        Serialises concurrent near-expiry refreshes via a per-key asyncio.Lock so
-        that only one worker calls the IdP at a time.  After acquiring the lock the
-        method re-reads the token from Vault; if the first waiter already refreshed
-        the token we return that fresh value immediately without a second IdP call.
+        Deduplicates concurrent refreshes per ``(event_loop, gateway_id, team_id,
+        app_user_email)`` and shields the running task so caller cancellation does
+        not drop a rotated refresh token before it is written back to Vault.
 
         Args:
             gateway_id: Gateway ID
@@ -1094,52 +1186,44 @@ class VaultTokenBackend(AbstractTokenBackend):
             refresh_token: Plain-text refresh token
             vault_data: Current Vault token data (for preserving metadata)
             threshold_seconds: Seconds before expiry to consider token near-expiry.
-                Must match the value used by the caller (get_user_token) so the
-                "already refreshed" recheck uses the same freshness window as the
-                near-expiry trigger.
 
         Returns:
             New access token or None if refresh failed
         """
-        lock = await self._get_refresh_lock(gateway_id, team_id, app_user_email)
-        async with lock:
-            # Re-read under the lock.  If a concurrent waiter already completed the
-            # refresh cycle the token will no longer be near-expiry — return it
-            # without burning the (potentially one-use) refresh token a second time.
-            mcp_url_check = self._resolve_mcp_url(gateway_id)
-            path_check = self._construct_vault_path(team_id, mcp_url_check, app_user_email)
-            fresh_result = await self._vault_request("GET", path_check)
-            if fresh_result and "data" in fresh_result:
-                fresh_data = fresh_result["data"]["data"]
-                fresh_token = fresh_data.get("token", {}).get("access_token")
-                fresh_expires_str = fresh_data.get("expires_at")
-                if fresh_token:
-                    if not fresh_expires_str:
-                        # IdP omitted expires_in — any fresh access token written by
-                        # the winner is valid indefinitely.  Return it immediately to
-                        # avoid burning a rotating refresh token a second time.
-                        logger.debug(
-                            "Token already refreshed (no expiry) by a concurrent waiter for gateway %s, user %s",
-                            SecurityValidator.sanitize_log_message(gateway_id),
-                            SecurityValidator.sanitize_log_message(app_user_email),
-                        )
-                        return fresh_token
-                    fresh_expires = _parse_expires_at(fresh_expires_str)
-                    fresh_threshold = compute_effective_refresh_threshold(fresh_expires, fresh_data.get("updated_at"), threshold_seconds)
-                    # Use the adaptive threshold consistent with the trigger window.
-                    if (fresh_expires - datetime.now(timezone.utc)).total_seconds() >= fresh_threshold:
-                        logger.debug(
-                            "Token already refreshed by a concurrent waiter for gateway %s, user %s",
-                            SecurityValidator.sanitize_log_message(gateway_id),
-                            SecurityValidator.sanitize_log_message(app_user_email),
-                        )
-                        return fresh_token
-                    latest_refresh = fresh_data.get("token", {}).get("refresh_token")
-                    if latest_refresh:
-                        refresh_token = latest_refresh
-                        vault_data = fresh_data
+        key = (asyncio.get_running_loop(), gateway_id, team_id, app_user_email)
+        task = _vault_inflight_refreshes.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(self._run_refresh_with_lock(gateway_id, team_id, app_user_email, refresh_token, vault_data, threshold_seconds=threshold_seconds))
+            _vault_inflight_refreshes[key] = task
 
-            return await self._do_refresh_access_token(gateway_id, team_id, app_user_email, refresh_token, vault_data)
+            def _cleanup(finished: asyncio.Task[_VaultRefreshResult]) -> None:
+                """Drop finished task references and consume unexpected exceptions.
+
+                Args:
+                    finished: Completed refresh task.
+                """
+                if _vault_inflight_refreshes.get(key) is finished:
+                    _vault_inflight_refreshes.pop(key, None)
+                if not finished.cancelled():
+                    finished.exception()
+
+            task.add_done_callback(_cleanup)
+
+        try:
+            new_token, outcome, err = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            logger.warning(
+                "Caller cancelled while awaiting Vault OAuth token refresh for gateway %s, user %s; allowing background refresh to finish",
+                SecurityValidator.sanitize_log_message(gateway_id),
+                SecurityValidator.sanitize_log_message(app_user_email),
+            )
+            raise
+
+        if outcome is not None:
+            _last_vault_refresh_outcome.set(outcome)
+        if err is not None:
+            raise err
+        return new_token
 
     async def _do_refresh_access_token(
         self,
@@ -1256,7 +1340,7 @@ class VaultTokenBackend(AbstractTokenBackend):
             Access token and metadata after a successful refresh
         """
         # Get the gateway configuration
-        gateway = self.db.query(Gateway).filter(Gateway.id == gateway_id).first()
+        gateway = self._load_gateway_for_refresh(gateway_id)
 
         if not gateway or not gateway.oauth_config:
             logger.error("No OAuth configuration found for gateway %s", SecurityValidator.sanitize_log_message(gateway_id))
@@ -1308,7 +1392,7 @@ class VaultTokenBackend(AbstractTokenBackend):
         apply_omit_resource_and_normalize(oauth_config, gateway.url, gateway_id)
 
         # Use OAuthManager to refresh the token
-        oauth_manager = OAuthManager()
+        oauth_manager = self._build_oauth_manager()
 
         logger.info(
             "Attempting to refresh token in Vault for gateway %s, user %s",

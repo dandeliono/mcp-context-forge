@@ -1321,6 +1321,63 @@ async def test_refresh_token_http_error_retries_with_backoff(oauth_manager):
 
 
 @pytest.mark.asyncio
+async def test_build_token_request_timeout_caps_connect(oauth_manager):
+    """Token endpoint timeout caps connect at 8s while preserving overall timeout."""
+    t_long = oauth_manager._build_token_request_timeout(30)
+    assert isinstance(t_long, httpx.Timeout)
+    assert t_long.connect == 8.0
+    assert t_long.read == 30.0
+    assert t_long.write == 30.0
+    assert t_long.pool == 30.0
+
+    t_short = oauth_manager._build_token_request_timeout(5)
+    assert t_short.connect == 5.0
+    assert t_short.read == 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [httpx.ReadTimeout("read timed out"), httpx.RemoteProtocolError("server disconnected")],
+)
+async def test_refresh_token_skips_retry_after_request_sent(oauth_manager, exc):
+    """ReadTimeout and RemoteProtocolError do not retry to protect rotating refresh tokens."""
+    oauth_manager.max_retries = 3
+    mock_client = AsyncMock()
+    mock_client.post.side_effect = exc
+
+    with (
+        patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)),
+        patch("mcpgateway.services.oauth_manager.asyncio.sleep", new=AsyncMock()) as sleep_mock,
+    ):
+        with pytest.raises(OAuthError) as exc_info:
+            await oauth_manager.refresh_token("old-rt", {"client_id": "cid", "token_url": "https://auth/token"})
+
+    assert exc_info.value.error_code == "token_refresh_timeout"
+    assert not isinstance(exc_info.value, OAuthInvalidGrantError)
+    assert mock_client.post.await_count == 1
+    sleep_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_connect_timeout_retries(oauth_manager):
+    """ConnectTimeout happens before sending the request body and continues to retry."""
+    oauth_manager.max_retries = 2
+    mock_client = AsyncMock()
+    mock_client.post.side_effect = httpx.ConnectTimeout("connect timed out")
+
+    with (
+        patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)),
+        patch("mcpgateway.services.oauth_manager.asyncio.sleep", new=AsyncMock()) as sleep_mock,
+    ):
+        with pytest.raises(OAuthError, match="Failed to refresh token after 2 attempts"):
+            await oauth_manager.refresh_token("old-rt", {"client_id": "cid", "token_url": "https://auth/token"})
+
+    assert mock_client.post.await_count == 2
+    sleep_mock.assert_awaited_once_with(1)
+
+
+@pytest.mark.asyncio
 async def test_refresh_token_with_resource_string(oauth_manager):
     mock_response = MagicMock()
     mock_response.status_code = 200

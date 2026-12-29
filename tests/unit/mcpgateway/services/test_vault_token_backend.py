@@ -2769,3 +2769,42 @@ async def test_vault_invalid_grant_skips_revoke_when_refresh_token_rotated_concu
 
     assert result == "concurrent-vault-new"
     backend.revoke_user_tokens.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_vault_cancelled_caller_keeps_single_flight_refresh_alive():
+    """Cancelling one caller keeps Vault's single-flight refresh running and deduplicates concurrent callers."""
+    from mcpgateway.services.token_backends import vault_backend as vault_backend_mod
+
+    backend, _ = _make_backend_r7()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow_do_refresh(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return "vault-rotated-token"
+
+    with (
+        patch.object(backend, "_vault_request", new_callable=AsyncMock, return_value=None),
+        patch.object(backend, "_do_refresh_access_token", new=AsyncMock(side_effect=slow_do_refresh)),
+    ):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                backend._refresh_access_token("gw-sf", "team-1", "alice@example.com", "rt-old", {"token": {"scopes": ["mcp.read"]}, "user_id": "u1"}),
+                timeout=0.05,
+            )
+
+        assert started.is_set()
+        second = asyncio.create_task(
+            backend._refresh_access_token("gw-sf", "team-1", "alice@example.com", "rt-old", {"token": {"scopes": ["mcp.read"]}, "user_id": "u1"})
+        )
+        await asyncio.sleep(0.02)
+        release.set()
+        assert await second == "vault-rotated-token"
+
+    assert calls == 1
+    assert not [k for k in vault_backend_mod._vault_inflight_refreshes if k[1] == "gw-sf"]

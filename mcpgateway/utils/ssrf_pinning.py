@@ -293,7 +293,7 @@ class PinnedTarget:
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 if _is_tls_failure(exc):
                     raise
-                logger.debug(
+                logger.warning(
                     "Pinned attempt failed for %s target; trying the next validated address (%s)",
                     "an IPv6" if ":" in address else "an IPv4",
                     type(exc).__name__,

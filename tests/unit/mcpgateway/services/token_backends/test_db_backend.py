@@ -1631,3 +1631,252 @@ async def test_refresh_success_logs_expires_in_without_leaking_tokens(backend_no
     assert "brand-new-secret-access" not in info_messages
     assert "brand-new-secret-refresh" not in info_messages
     assert "old-secret-refresh" not in info_messages
+
+
+@pytest.mark.asyncio
+async def test_get_user_token_cancelled_caller_keeps_single_flight_refresh_alive(backend_no_encryption, mock_db):
+    """Cancelling one caller does not abort the shielded background refresh or duplicate IdP calls."""
+    from mcpgateway.services.token_backends import db_backend as db_backend_mod
+
+    now = datetime.now(timezone.utc)
+    record = _make_token_record(
+        access_token="expiring-token",
+        refresh_token="rt-old",
+        updated_at=now - timedelta(seconds=250),
+        expires_at=now + timedelta(seconds=38),
+    )
+    mock_db.execute.return_value.scalar_one_or_none.return_value = record
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow_refresh(token_record):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        token_record.access_token = "rotated-access"
+        token_record.refresh_token = "rt-new"
+        token_record.updated_at = datetime.now(timezone.utc)
+        token_record.expires_at = datetime.now(timezone.utc) + timedelta(seconds=299)
+        return "rotated-access"
+
+    with patch.object(backend_no_encryption, "_refresh_access_token", new=AsyncMock(side_effect=slow_refresh)):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(backend_no_encryption.get_user_token("gw-1", "team-1", "user@test.com", threshold_seconds=300), timeout=0.05)
+
+        assert started.is_set()
+        task2 = asyncio.create_task(backend_no_encryption.get_user_token("gw-1", "team-1", "user@test.com", threshold_seconds=300))
+        await asyncio.sleep(0.02)
+        release.set()
+        assert await task2 == "rotated-access"
+
+    assert calls == 1
+    assert not [k for k in db_backend_mod._inflight_refreshes if k[1] == "gw-1"]
+
+
+@pytest.mark.asyncio
+async def test_detached_refresh_persists_after_caller_session_closed():
+    """With a real SQLAlchemy Session, closing caller session after timeout still persists rotated tokens."""
+    from contextlib import contextmanager
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from mcpgateway.db import Base, Gateway, OAuthToken
+    from mcpgateway.services.token_backends import db_backend as db_backend_mod
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine, tables=[Gateway.__table__, OAuthToken.__table__])
+    SessionFactory = sessionmaker(bind=engine)
+
+    @contextmanager
+    def fake_fresh_db_session():
+        sess = SessionFactory()
+        try:
+            yield sess
+        finally:
+            sess.close()
+
+    now = datetime.now(timezone.utc)
+    with fake_fresh_db_session() as seed_db:
+        seed_db.add(
+            Gateway(
+                id="gw-sqlite",
+                name="IBKR",
+                slug="ibkr",
+                url="https://api.ibkr.com/v1/api/mcp-public",
+                transport="STREAMABLEHTTP",
+                auth_type="oauth",
+                oauth_config={"client_id": "cid", "token_url": "https://api.ibkr.com/oauth2/api/v1/token"},
+                visibility="public",
+            )
+        )
+        seed_db.add(
+            OAuthToken(
+                gateway_id="gw-sqlite",
+                user_id="oauth-u",
+                app_user_email="user@test.com",
+                access_token="old-access",
+                refresh_token="old-refresh",
+                token_type="Bearer",
+                expires_at=now + timedelta(seconds=30),
+                updated_at=now - timedelta(seconds=269),
+                scopes=["mcp.read"],
+            )
+        )
+        seed_db.commit()
+
+    settings = MagicMock()
+    settings.auth_encryption_secret = None
+    settings.oauth_request_timeout = 30
+    settings.oauth_max_retries = 3
+    caller_db = SessionFactory()
+    backend = DatabaseTokenBackend(caller_db, settings)
+    backend.encryption = None
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_oauth_refresh(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 299}
+
+    with (
+        patch("mcpgateway.services.token_backends.db_backend.fresh_db_session", side_effect=fake_fresh_db_session),
+        patch("mcpgateway.services.token_backends.db_backend.OAuthManager") as mock_oauth_cls,
+    ):
+        mock_oauth = AsyncMock()
+        mock_oauth.refresh_token.side_effect = slow_oauth_refresh
+        mock_oauth_cls.return_value = mock_oauth
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(backend.get_user_token("gw-sqlite", None, "user@test.com", threshold_seconds=300), timeout=0.05)
+
+        assert started.is_set()
+        # Simulate caller request/health check tearing down its session on timeout
+        caller_db.close()
+        release.set()
+
+        # Wait for shielded background task to complete
+        for _ in range(50):
+            if not [k for k in db_backend_mod._inflight_refreshes if k[1] == "gw-sqlite"]:
+                break
+            await asyncio.sleep(0.01)
+
+    with fake_fresh_db_session() as verify_db:
+        row = verify_db.query(OAuthToken).filter_by(gateway_id="gw-sqlite", app_user_email="user@test.com").one()
+        assert row.access_token == "new-access"
+        assert row.refresh_token == "new-refresh"
+
+
+@pytest.mark.asyncio
+async def test_detached_refresh_cas_skips_overwrite_and_deleted_row():
+    """Detached refresh CAS refuses to overwrite a newer refresh_token or recreate a deleted row."""
+    from contextlib import contextmanager
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from mcpgateway.db import Base, Gateway, OAuthToken
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine, tables=[Gateway.__table__, OAuthToken.__table__])
+    SessionFactory = sessionmaker(bind=engine)
+
+    @contextmanager
+    def fake_fresh_db_session():
+        sess = SessionFactory()
+        try:
+            yield sess
+        finally:
+            sess.close()
+
+    now = datetime.now(timezone.utc)
+    with fake_fresh_db_session() as seed_db:
+        seed_db.add(
+            Gateway(
+                id="gw-cas",
+                name="IBKR",
+                slug="ibkr-cas",
+                url="https://api.ibkr.com/v1/api/mcp-public",
+                transport="STREAMABLEHTTP",
+                auth_type="oauth",
+                oauth_config={"client_id": "cid", "token_url": "https://api.ibkr.com/oauth2/api/v1/token"},
+                visibility="public",
+            )
+        )
+        seed_db.add(
+            OAuthToken(
+                gateway_id="gw-cas",
+                user_id="oauth-u",
+                app_user_email="user@test.com",
+                access_token="old-access",
+                refresh_token="rt-initial",
+                token_type="Bearer",
+                expires_at=now + timedelta(seconds=30),
+                updated_at=now - timedelta(seconds=269),
+                scopes=["mcp.read"],
+            )
+        )
+        seed_db.commit()
+
+    settings = MagicMock()
+    settings.auth_encryption_secret = None
+    settings.oauth_request_timeout = 30
+    settings.oauth_max_retries = 3
+    backend = DatabaseTokenBackend(SessionFactory(), settings)
+    backend.encryption = None
+
+    with patch("mcpgateway.services.token_backends.db_backend.fresh_db_session", side_effect=fake_fresh_db_session):
+        snapshot = {
+            "attempted_encrypted_refresh": "rt-initial",
+            "prior_expires_at": now + timedelta(seconds=30),
+            "prior_updated_at": now - timedelta(seconds=269),
+        }
+        # Simulate concurrent re-authorization rotating refresh_token
+        with fake_fresh_db_session() as reauth_db:
+            row = reauth_db.query(OAuthToken).filter_by(gateway_id="gw-cas").one()
+            row.access_token = "reauth-access"
+            row.refresh_token = "rt-reauth"
+            row.expires_at = now + timedelta(seconds=299)
+            row.updated_at = now
+            reauth_db.commit()
+
+        token, outcome, err = await backend._persist_detached_refresh_success(
+            gateway_id="gw-cas",
+            app_user_email="user@test.com",
+            snapshot=snapshot,
+            attempted_refresh_token="rt-initial",
+            new_access_token="stale-refresh-access",
+            encrypted_access="stale-refresh-access",
+            encrypted_refresh="rt-stale",
+            expires_in=299,
+            rotated=True,
+        )
+        assert token == "reauth-access"
+        assert outcome is None
+        assert err is None
+        with fake_fresh_db_session() as check_db:
+            row = check_db.query(OAuthToken).filter_by(gateway_id="gw-cas").one()
+            assert row.refresh_token == "rt-reauth"
+
+        # Simulate concurrent revoke deleting the row
+        with fake_fresh_db_session() as revoke_db:
+            revoke_db.query(OAuthToken).filter_by(gateway_id="gw-cas").delete()
+            revoke_db.commit()
+
+        token2, outcome2, err2 = await backend._persist_detached_refresh_success(
+            gateway_id="gw-cas",
+            app_user_email="user@test.com",
+            snapshot=snapshot,
+            attempted_refresh_token="rt-initial",
+            new_access_token="ghost-access",
+            encrypted_access="ghost-access",
+            encrypted_refresh="rt-ghost",
+            expires_in=299,
+            rotated=True,
+        )
+        assert (token2, outcome2, err2) == (None, None, None)
+        with fake_fresh_db_session() as check_db:
+            assert check_db.query(OAuthToken).filter_by(gateway_id="gw-cas").count() == 0

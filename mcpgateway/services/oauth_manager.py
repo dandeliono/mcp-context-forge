@@ -396,6 +396,24 @@ class OAuthManager:
             return httpx.AsyncClient(verify=ssl_context)
         return get_isolated_http_client(follow_redirects=False)
 
+    @staticmethod
+    def _build_token_request_timeout(request_timeout: int | float) -> httpx.Timeout:
+        """Build an httpx timeout that fails over slow connects quickly.
+
+        A short connect timeout lets pinned multi-IP dialing move to the next
+        validated address before an outer caller deadline cancels the request,
+        while preserving the full timeout for reading the token response.
+
+        Args:
+            request_timeout: Overall OAuth request timeout in seconds.
+
+        Returns:
+            An httpx.Timeout with connect capped at 8 seconds.
+        """
+        total = float(request_timeout)
+        connect_timeout = min(8.0, total)
+        return httpx.Timeout(timeout=total, connect=connect_timeout)
+
     async def _post_token_request(
         self, url: str, data: Any, ca_certificate: Optional[str] = None, client_cert: Optional[str] = None, client_key: Optional[str] = None, headers: Optional[Dict[str, str]] = None
     ) -> httpx.Response:
@@ -454,7 +472,15 @@ class OAuthManager:
         # Use connect_async so every validated address is tried (#7409), and the
         # same TLS client as discovery GETs (_oauth_http_client).
         async with self._oauth_http_client(ca_certificate=ca_certificate, client_cert=client_cert, client_key=client_key) as client:
-            return await pinned_target.connect_async(client, "POST", url, headers=pinned_headers, timeout=self.request_timeout, follow_redirects=False, **body)
+            return await pinned_target.connect_async(
+                client,
+                "POST",
+                url,
+                headers=pinned_headers,
+                timeout=self._build_token_request_timeout(self.request_timeout),
+                follow_redirects=False,
+                **body,
+            )
 
     # Keys whose values must never be echoed in error messages or logs.
     _SENSITIVE_TOKEN_KEYS = frozenset({"access_token", "refresh_token", "id_token", "client_secret", "password", "subject_token", "actor_token", "client_assertion"})
@@ -2666,6 +2692,19 @@ class OAuthManager:
             except httpx.HTTPError as e:
                 err_response = getattr(e, "response", None)
                 err_status = err_response.status_code if isinstance(err_response, httpx.Response) else None
+                if isinstance(e, (httpx.ReadTimeout, httpx.RemoteProtocolError)):
+                    logger.warning(
+                        "Token refresh attempt %s failed after sending request (http_status=%s, error_type=%s); skipping retry to protect rotating refresh tokens",
+                        attempt + 1,
+                        err_status,
+                        type(e).__name__,
+                    )
+                    raise OAuthError(
+                        f"Token refresh interrupted after sending request: {type(e).__name__}",
+                        error_code="token_refresh_timeout",
+                        status_code=err_status,
+                        provider_error_code=type(e).__name__,
+                    ) from e
                 logger.warning("Token refresh attempt %s failed (http_status=%s): %s", attempt + 1, err_status, type(e).__name__)
                 if attempt == self.max_retries - 1:
                     raise OAuthError(
