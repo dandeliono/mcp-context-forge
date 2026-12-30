@@ -2673,6 +2673,12 @@ class OAuthManager:
 
                 if response.status_code in [400, 401]:
                     error_payload = self._redact_token_response(parsed_error_response)
+                    logger.warning(
+                        "OAuth token refresh rejected with status %s (error_code=%s): %s",
+                        response.status_code,
+                        safe_error_code or "none",
+                        error_payload,
+                    )
                     if safe_error_code == "invalid_grant":
                         raise OAuthInvalidGrantError(
                             f"Refresh token permanently invalid (invalid_grant): {error_payload}",

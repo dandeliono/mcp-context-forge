@@ -6370,7 +6370,11 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                                     with fresh_db_session() as token_db:
                                         user_context = build_token_user_context(token_db, user_email, None)
                                         token_storage = TokenStorageService(token_db, user_context=user_context)
-                                        access_token = await token_storage.get_user_token(gateway_id, user_email)
+                                        if settings.health_check_oauth_refresh_enabled:
+                                            access_token = await token_storage.get_user_token(gateway_id, user_email)
+                                        else:
+                                            validation_token = await token_storage.read_validation_token(gateway_id, user_email)
+                                            access_token = validation_token.access_token if validation_token and validation_token.status == "valid" else None
 
                                     if access_token:
                                         headers["Authorization"] = f"Bearer {access_token}"

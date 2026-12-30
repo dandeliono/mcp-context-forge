@@ -3169,6 +3169,13 @@ class Settings(  # pylint: disable=too-many-ancestors
     unhealthy_threshold: int = 3
     # Max concurrent health checks per worker
     max_concurrent_health_checks: int = 10
+    # Allow background health checks to refresh expiring authorization_code OAuth tokens.
+    # When False, health checks read stored tokens without triggering refresh_token rotation.
+    # Env: HEALTH_CHECK_OAUTH_REFRESH_ENABLED
+    health_check_oauth_refresh_enabled: bool = Field(
+        default=True,
+        description="Allow gateway health checks to refresh expiring authorization_code OAuth tokens",
+    )
 
     # Auto-refresh tools/resources/prompts from gateways during health checks
     # When enabled, tools/resources/prompts are fetched and synced with DB during health checks

@@ -1379,6 +1379,32 @@ async def test_refresh_token_connect_timeout_retries(oauth_manager):
 
 
 @pytest.mark.asyncio
+async def test_refresh_token_400_logs_redacted_error_description(oauth_manager, caplog):
+    """400 invalid_grant logs sanitized error_description without leaking token values."""
+    mock_response = MagicMock()
+    mock_response.status_code = 400
+    mock_response.headers = {"content-type": "application/json"}
+    mock_response.json.return_value = {
+        "error": "invalid_grant",
+        "error_description": "Refresh token already used",
+        "refresh_token": "secret-rt",
+    }
+
+    mock_client = AsyncMock()
+    mock_client.post.return_value = mock_response
+    with (
+        patch("mcpgateway.services.oauth_manager.get_isolated_http_client", _isolated_client(mock_client)),
+        caplog.at_level(logging.WARNING, logger="mcpgateway.services.oauth_manager"),
+    ):
+        with pytest.raises(OAuthInvalidGrantError):
+            await oauth_manager.refresh_token("old-rt", {"client_id": "cid", "token_url": "https://auth/token"})
+
+    assert "invalid_grant" in caplog.text
+    assert "Refresh token already used" in caplog.text
+    assert "secret-rt" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_refresh_token_with_resource_string(oauth_manager):
     mock_response = MagicMock()
     mock_response.status_code = 200
