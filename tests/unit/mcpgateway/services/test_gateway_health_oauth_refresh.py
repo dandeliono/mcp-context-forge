@@ -61,6 +61,7 @@ def _make_pinned_target(captured_headers: list[dict[str, str]]) -> MagicMock:
 
     @asynccontextmanager
     async def _stream_async(_client, _method, _url, *, headers=None, **_kwargs):
+        """Record request headers and yield a stub HTTP response."""
         captured_headers.append(dict(headers or {}))
         yield response
 
